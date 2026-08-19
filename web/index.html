@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>دونجون فلیکر — افسانهٔ دونجون</title>
+<style>
+  :root { --bg:#121620; --panel:#1c2230; --border:#5a6987; --text:#ebf0fa; --dim:#a0aabe; --gold:#ffcd46; --accent:#46aaff; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text);
+    font-family:"Vazirmatn","Segoe UI","Tahoma",sans-serif; display:flex; align-items:center; justify-content:center; }
+  #app { background:var(--bg); padding:14px; border-radius:16px; max-width:680px; width:100%; }
+  h1 { text-align:center; font-size:22px; margin:4px 0 2px; color:var(--accent); }
+  .sub { text-align:center; color:var(--dim); margin:0 0 10px; font-size:13px; }
+  #hud { display:flex; align-items:center; gap:10px; background:var(--panel);
+    border:1px solid var(--border); border-radius:12px; padding:8px 12px; margin-bottom:8px; }
+  .hpwrap { flex:1; }
+  .lbl { color:var(--dim); font-size:12px; }
+  #hpbar { height:14px; background:#3c1e1e; border-radius:7px; overflow:hidden; margin-top:2px; }
+  #hpfill { height:100%; background:#5ad26e; width:100%; transition:width .15s; }
+  .stat { text-align:center; min-width:64px; }
+  .stat .v { font-size:17px; font-weight:700; }
+  #wrap { position:relative; border:3px solid var(--border); border-radius:10px; overflow:hidden; touch-action:none; }
+  canvas { display:block; width:100%; }
+  #banner { position:absolute; bottom:14px; left:0; right:0; text-align:center; color:#ffd65a;
+    font-size:18px; font-weight:700; pointer-events:none; text-shadow:0 1px 4px rgba(0,0,0,.9); }
+  #overlay { position:absolute; inset:0; background:rgba(5,8,14,.82); display:none;
+    flex-direction:column; align-items:center; justify-content:center; text-align:center; gap:8px; }
+  #overlay h2 { font-size:30px; margin:0; }
+  #overlay .info { color:var(--gold); font-size:19px; }
+  .hint { text-align:center; color:var(--dim); font-size:12.5px; margin-top:8px; line-height:1.7; }
+  button { margin-top:6px; padding:9px 26px; font-size:15px; font-family:inherit; font-weight:700;
+    background:var(--accent); color:#04213a; border:none; border-radius:10px; cursor:pointer; }
+  button:hover { filter:brightness(1.1); }
+  #damages { position:absolute; inset:0; pointer-events:none; }
+  .dmg { position:absolute; transform:translate(-50%,-50%); font-weight:700; color:#ff5030;
+    font-size:16px; animation:up .9s ease-out forwards; text-shadow:0 1px 2px #000; }
+  .dmg.heal { color:#5ad26e; }
+  @keyframes up { to { transform:translate(-50%,-190%); opacity:0; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>دونجون فلیکر</h1>
+  <p class="sub">افسانهٔ دونجون — هر پنج طبقه را پاکسازی کن</p>
+  <div id="hud">
+    <div class="hpwrap">
+      <div class="lbl">جان</div>
+      <div id="hpbar"><div id="hpfill"></div></div>
+      <div class="lbl" id="hptext">۰ / ۱۲۰</div>
+    </div>
+    <div class="stat"><div class="lbl">طبقه</div><div class="v" id="flr">۱ / ۵</div></div>
+    <div class="stat"><div class="lbl">حمله</div><div class="v" id="atk">۸</div></div>
+    <div class="stat"><div class="lbl">سکه</div><div class="v" id="gold" style="color:var(--gold)">۰</div></div>
+  </div>
+  <div id="wrap">
+    <canvas id="cv" width="480" height="460"></canvas>
+    <div id="damages"></div>
+    <div id="banner"></div>
+    <div id="overlay">
+      <h2 id="ovTitle">شکست خوردی…</h2>
+      <div class="info" id="ovInfo"></div>
+      <button id="again">شروع دوباره</button>
+    </div>
+  </div>
+  <p class="hint">روی قهرمان بکشید و رها کنید تا پرتاب شود (یا جهتنما / WASD) • هیولاها را نابود کنید تا پلهها باز شود • «R» برای شروع دوباره</p>
+</div>
+<script>
+"use strict";
+/* ---------- core (mirror of game_logic.c) ---------- */
+const GRID_W=10, GRID_H=8, MAX_FLOOR=5, TILE=48, OX=0, OY=0;
+const WALL=1, STAIRS=2;
+const M={RAT:0,SKEL:1,GOLEM:2,BOSS:3};
+const ITEM={HEAL:0,GOLD:1};
+const FA=["۰","۱","۲","۳","۴","۵","۶","۷","۸","۹"];
+const fa = n => String(n).replace(/[0-9]/g,d=>FA[+d]);
+
+let state={};
+function newGame(seed){
+  let s={rng:seed||0x9e3779b9, hero:{x:1,y:1,hp:120,maxhp:120,atk:8,gold:0,floor:1,alive:true},
+          monsters:[],items:[],tile:[],goalX:GRID_W-2,goalY:GRID_H-2,stairs:false,over:0};
+  s.hero.floor=1; buildFloor(s,1); return s;
+}
+function rnd(s){ s.rng=(s.rng^=Math.imul(s.rng^s.rng>>>16,0x21f0aaad)>>>15)^s.rng; s.rng=Math.imul(s.rng,0x735a2d97)>>>0; return s.rng>>>0; }
+function monsterAt(s,x,y){ for(const m of s.monsters) if(m.alive&&m.x===x&&m.y===y) return m; return null; }
+function itemAt(s,x,y){ for(const it of s.items) if(it.alive&&it.x===x&&it.y===y) return it; return null; }
+function blocked(s,x,y){ return x<0||x>=GRID_W||y<0||y>=GRID_H||s.tile[y][x]===WALL; }
+function freeCell(s,x,y){
+  if(x<=0||x>=GRID_W-1||y<=0||y>=GRID_H-1) return false;
+  if(s.tile[y][x]===WALL) return false;
+  if(s.hero.alive&&s.hero.x===x&&s.hero.y===y) return false;
+  if(monsterAt(s,x,y)) return false;
+  if(itemAt(s,x,y)) return false;
+  if(x===s.goalX&&y===s.goalY) return false;
+  return true;
+}
+function buildFloor(s,floor){
+  s.hero.floor=floor;
+  s.tile=[];
+  for(let y=0;y<GRID_H;y++){ s.tile[y]=[]; for(let x=0;x<GRID_W;x++) s.tile[y][x]=0; }
+  for(let x=0;x<GRID_W;x++){ s.tile[0][x]=WALL; s.tile[GRID_H-1][x]=WALL; }
+  for(let y=0;y<GRID_H;y++){ s.tile[y][0]=WALL; s.tile[y][GRID_W-1]=WALL; }
+  const px=[3,6,4,7,2,5], py=[2,2,4,5,4,6];
+  const n=3+(rnd(s)%3);
+  for(let i=0;i<n;i++){
+    const w=px[(i+(rnd(s)%3))%6], h=py[(i+(rnd(s)%3))%6];
+    if((w===1&&h===1)||(w===GRID_W-2&&h===GRID_H-2)) continue;
+    let en=0; if(s.tile[h][w-1]===0)en++; if(s.tile[h][w+1]===0)en++; if(s.tile[h-1][w]===0)en++; if(s.tile[h+1][w]===0)en++;
+    if(en<2) continue;
+    s.tile[h][w]=WALL;
+  }
+  s.hero.x=1; s.hero.y=1; s.goalX=GRID_W-2; s.goalY=GRID_H-2; s.tile[s.goalY][s.goalX]=STAIRS; s.stairs=false;
+  s.monsters=[]; const count=Math.min(3+floor,16);
+  for(let i=0;i<count;i++){
+    let x,y,tries=0;
+    do{ x=1+(rnd(s)%(GRID_W-2)); y=1+(rnd(s)%(GRID_H-2)); tries++; }while(!freeCell(s,x,y)&&tries<200);
+    if(tries>=200) break;
+    let kind=M.RAT;
+    if(floor>=5&&(rnd(s)%100)<30) kind=M.BOSS;
+    else if(floor>=3&&(rnd(s)%100)<40) kind=M.GOLEM;
+    else if(floor>=2&&(rnd(s)%100)<45) kind=M.SKEL;
+    let hp,atk;
+    if(kind===M.RAT){hp=10+3*floor;atk=1+floor;}
+    else if(kind===M.SKEL){hp=16+4*floor;atk=2+floor;}
+    else if(kind===M.GOLEM){hp=28+6*floor;atk=3+floor;}
+    else {hp=60+12*floor;atk=5+2*floor;}
+    s.monsters.push({x,y,kind,hp,maxhp:hp,atk,alive:true});
+  }
+  s.items=[];
+  const pots=2+(floor>>1), golds=4+floor;
+  for(let i=0;i<pots;i++){ let x,y,tries=0; do{ x=1+(rnd(s)%(GRID_W-2)); y=1+(rnd(s)%(GRID_H-2)); tries++; }while(!freeCell(s,x,y)&&tries<200);
+    if(tries>=200)break; s.items.push({x,y,type:ITEM.HEAL,amount:18+4*floor,alive:true}); }
+  for(let i=0;i<golds;i++){ let x,y,tries=0; do{ x=1+(rnd(s)%(GRID_W-2)); y=1+(rnd(s)%(GRID_H-2)); tries++; }while(!freeCell(s,x,y)&&tries<200);
+    if(tries>=200)break; s.items.push({x,y,type:ITEM.GOLD,amount:5+3*floor,alive:true}); }
+  if(s.hero.hp<s.hero.maxhp){ s.hero.hp=Math.min(s.hero.maxhp,s.hero.hp+8+2*floor); }
+  s.over=0;
+}
+function knock(s,m,dx,dy){ const nx=m.x+dx,ny=m.y+dy;
+  if(!blocked(s,nx,ny)&&!monsterAt(s,nx,ny)&&!itemAt(s,nx,ny)&&!(s.hero.x===nx&&s.hero.y===ny)){ m.x=nx;m.y=ny; return true;} return false; }
+function hurt(s,d){ s.hero.hp-=Math.max(0,d); if(s.hero.hp<=0){s.hero.hp=0;s.hero.alive=false;s.over=-1;} }
+function collect(s){ const it=itemAt(s,s.hero.x,s.hero.y); if(!it)return; if(it.type===ITEM.HEAL){ s.hero.hp=Math.min(s.hero.maxhp,s.hero.hp+it.amount); } else s.hero.gold+=it.amount; it.alive=false; }
+function attackMon(s,m,dx,dy){ m.hp-=s.hero.atk; if(m.hp<=0){ m.alive=false; s.hero.gold+=4+s.hero.floor; } else { hurt(s,m.atk); knock(s,m,dx,dy); } }
+function heroSlide(s,dx,dy){ let moved=false;
+  for(;;){ const nx=s.hero.x+dx, ny=s.hero.y+dy;
+    if(blocked(s,nx,ny)) break;
+    if(s.tile[ny][nx]===STAIRS){ if(s.stairs){ s.hero.x=nx;s.hero.y=ny;moved=true; } break; }
+    const m=monsterAt(s,nx,ny);
+    if(m){ attackMon(s,m,dx,dy); moved=true; break; }
+    s.hero.x=nx;s.hero.y=ny;moved=true; collect(s); if(!s.hero.alive) break; }
+  return moved; }
+function updateStairs(s){ if(s.stairs)return; for(const m of s.monsters) if(m.alive)return; s.stairs=true; }
+function turn(s){ updateStairs(s);
+  for(const m of s.monsters){ if(!m.alive||!s.hero.alive)continue;
+    let dx=m.x<s.hero.x?1:(m.x>s.hero.x?-1:0);
+    let dy=m.y<s.hero.y?1:(m.y>s.hero.y?-1:0);
+    let adx=Math.abs(m.x-s.hero.x), ady=Math.abs(m.y-s.hero.y);
+    if(adx+ady===1){ hurt(s,m.atk); continue; }
+    if((rnd(s)%100)<15) continue;
+    let moved=false;
+    if(dx!==0&&dy!==0){ if(adx>=ady){
+      if(!blocked(s,m.x+dx,m.y)&&!monsterAt(s,m.x+dx,m.y)&&!(s.hero.x===m.x+dx&&s.hero.y===m.y)){m.x+=dx;moved=true;}
+      else if(!blocked(s,m.x,m.y+dy)&&!monsterAt(s,m.x,m.y+dy)&&!(s.hero.x===m.x&&s.hero.y===m.y+dy)){m.y+=dy;moved=true;}
+    } else {
+      if(!blocked(s,m.x,m.y+dy)&&!monsterAt(s,m.x,m.y+dy)&&!(s.hero.x===m.x&&s.hero.y===m.y+dy)){m.y+=dy;moved=true;}
+      else if(!blocked(s,m.x+dx,m.y)&&!monsterAt(s,m.x+dx,m.y)&&!(s.hero.x===m.x+dx&&s.hero.y===m.y)){m.x+=dx;moved=true;}
+    } moved=true;
+    } else {
+      if(!blocked(s,m.x+dx,m.y)&&!monsterAt(s,m.x+dx,m.y)&&!(s.hero.x===m.x+dx&&s.hero.y===m.y)) m.x+=dx;
+      else if(!blocked(s,m.x,m.y+dy)&&!monsterAt(s,m.x,m.y+dy)&&!(s.hero.x===m.x&&s.hero.y===m.y+dy)) m.y+=dy;
+    }
+  }
+  if(s.hero.alive) updateStairs(s); }
+function flick(s,dx,dy){ if(s.over)return; if(!dx&&!dy)return; if(dx&&dy){ dx=dx>0?1:-1; dy=dy>0?1:-1; }
+  const did=heroSlide(s,dx,dy); if(did) turn(s);
+  if(s.tile[s.hero.y][s.hero.x]===STAIRS&&s.stairs&&!s.over){ if(s.hero.floor>=MAX_FLOOR) s.over=1; else { buildFloor(s,s.hero.floor+1); onFloor(); } } }
+function step(s,dx,dy){ if(s.over)return; const nx=s.hero.x+dx,ny=s.hero.y+dy; if(blocked(s,nx,ny))return; if(s.tile[ny][nx]===STAIRS&&!s.stairs)return;
+  const m=monsterAt(s,nx,ny); if(m) attackMon(s,m,dx,dy); else { s.hero.x=nx;s.hero.y=ny; collect(s); }
+  if(!s.hero.alive)return; turn(s);
+  if(s.tile[s.hero.y][s.hero.x]===STAIRS&&s.stairs&&!s.over){ if(s.hero.floor>=MAX_FLOOR) s.over=1; else { buildFloor(s,s.hero.floor+1); onFloor(); } } }
+
+/* ---------- drawing ---------- */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const banner=document.getElementById('banner'), overlay=document.getElementById('overlay');
+let heroAnim=null;
+function heroPx(){ return [OX+s.hero.x*TILE+TILE/2, OY+s.hero.y*TILE+TILE/2]; }
+function cellRect(cx,cy){ return [OX+cx*TILE, OY+cy*TILE, TILE, TILE]; }
+const mColor=k=> k===M.SKEL?210 : k===M.GOLEM?140 : k===M.BOSS?210 : 150;
+function draw(){
+  ctx.fillStyle='#121620'; ctx.fillRect(0,0,480,460);
+  for(let y=0;y<GRID_H;y++)for(let x=0;x<GRID_W;x++){
+    const [rx,ry]=cellRect(x,y);
+    ctx.fillStyle = s.tile[y][x]===WALL ? '#3c4862' : ((x+y)%2?'#2e374c':'#283044');
+    ctx.fillRect(rx+1,ry+1,TILE-2,TILE-2);
+  }
+  // stairs
+  { const [rx,ry]=cellRect(s.goalX,s.goalY); const lx=rx+10,rx2=rx+TILE-10,ty=ry+10,by=ry+TILE-10;
+    if(s.stairs){ ctx.strokeStyle='#78c8ff'; ctx.fillStyle='#78c8ff'; const n=4;
+      for(let i=0;i<n;i++){ const x0=lx+(rx2-lx)*i/n,x1=lx+(rx2-lx)*(i+1)/n,y0=ty+(by-ty)*(n-1-i)/n,y1=ty+(by-ty)*(n-i)/n;
+        ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y0);ctx.lineTo(x1,y1);ctx.lineTo(x0,y1);ctx.closePath();ctx.fill();} }
+    else { ctx.fillStyle='#46526e'; ctx.strokeStyle='#5a6987'; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(rx+TILE/2,ry+TILE/2-8,7,Math.PI,0); ctx.stroke();
+      ctx.fillStyle='#5a6987'; ctx.beginPath();ctx.rect(rx+13,ry+18,TILE-26,TILE-28);ctx.fill(); ctx.fillStyle='#ebf0fa';ctx.beginPath();ctx.arc(rx+TILE/2,ry+30,2.5,0,7);ctx.fill(); }
+  }
+  // items
+  for(const it of s.items){ if(!it.alive)continue; const [rx,ry]=cellRect(it.x,it.y),cx=rx+TILE/2,cy=ry+TILE/2;
+    if(it.type===ITEM.HEAL){ ctx.fillStyle='#46dc6e'; ctx.beginPath();ctx.arc(cx,cy,10,0,7);ctx.fill();
+      ctx.fillStyle='#f0fff4'; ctx.fillRect(cx-4,cy-6,8,12); ctx.fillRect(cx-6,cy-4,12,8); }
+    else { ctx.fillStyle='#ffcd46'; ctx.beginPath();ctx.arc(cx,cy,10,0,7);ctx.fill();
+      ctx.fillStyle='#78550a'; ctx.beginPath();ctx.arc(cx,cy,5,0,7);ctx.fill(); } }
+  // monsters
+  for(const m of s.monsters){ if(!m.alive)continue; const [rx,ry]=cellRect(m.x,m.y),cx=rx+TILE/2,cy=ry+TILE/2;
+    const rad = m.kind===M.BOSS?17 : m.kind===M.GOLEM?15 : m.kind===M.SKEL?13 : 11;
+    ctx.fillStyle=`rgb(${mColor(m.kind)},${mColor(m.kind)},${mColor(m.kind)})`; ctx.strokeStyle='#14141a'; ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(cx,cy,rad,0,7);ctx.fill();ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.beginPath();ctx.arc(cx-rad/2-1,cy-1,3,0,7);ctx.arc(cx+rad/2-1,cy-1,3,0,7);ctx.fill();
+    ctx.fillStyle='#1e1e1e'; ctx.beginPath();ctx.arc(cx-rad/2,cy-1,1.8,0,7);ctx.arc(cx+rad/2,cy-1,1.8,0,7);ctx.fill();
+    const f=Math.max(0,m.hp/m.maxhp), bw=30;
+    ctx.fillStyle='#282828'; ctx.fillRect(cx-bw/2-1,ry+3,bw+2,5);
+    ctx.fillStyle='#5ad26e'; ctx.fillRect(cx-bw/2,ry+4,bw*f,3);
+  }
+  // hero
+  let px,py; [px,py]=heroPx();
+  if(heroAnim){ const t=Math.min(1,(performance.now()-heroAnim.t)/heroAnim.ms); const e=1-(1-t)*(1-t);
+    px=heroAnim.x0+(px-heroAnim.x0)*e; py=heroAnim.y0+(py-heroAnim.y0)*e; if(t>=1)heroAnim=null; }
+  ctx.fillStyle='rgba(40,90,140,.6)'; ctx.beginPath();ctx.arc(px,py,16,0,7);ctx.fill();
+  ctx.fillStyle='#46aaff'; ctx.strokeStyle='#1e5aa0'; ctx.lineWidth=2; ctx.beginPath();ctx.arc(px,py,12,0,7);ctx.fill();ctx.stroke();
+  ctx.strokeStyle='#f0faff'; ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(px+6,py-9);ctx.lineTo(px+12,py-15);ctx.lineTo(px+9,py-6);ctx.closePath();ctx.stroke();
+}
+function updHud(){ document.getElementById('hpfill').style.width=Math.max(0,s.hero.hp/s.hero.maxhp*100)+'%';
+  document.getElementById('hpfill').style.background= s.hero.hp/s.hero.maxhp>0.4?'#5ad26e':'#e65050';
+  document.getElementById('hptext').textContent=`${fa(s.hero.hp)} / ${fa(s.hero.maxhp)}`;
+  document.getElementById('flr').textContent=`${fa(s.hero.floor)} / ${fa(MAX_FLOOR)}`;
+  document.getElementById('atk').textContent=fa(s.hero.atk);
+  document.getElementById('gold').textContent=fa(s.hero.gold); }
+function setBanner(t){ banner.textContent=t; }
+let dmgBox=document.getElementById('damages');
+function floatText(px,py,text,heal){ const d=document.createElement('div'); d.className='dmg'+(heal?' heal':''); d.textContent=text;
+  const rect=cv.getBoundingClientRect(); d.style.left=(px/480*rect.width)+'px'; d.style.top=(py/460*rect.height)+'px';
+  dmgBox.appendChild(d); setTimeout(()=>d.remove(),900); }
+function onFloor(){ setBanner(s.hero.floor===1?'همهی هیولاها را نابود کن!':`طبقهٔ ${fa(s.hero.floor)} — ادامه!`); }
+
+let s=newGame(2026);
+function refresh(){ draw(); updHud();
+  if(s.over){ overlay.style.display='flex'; document.getElementById('ovTitle').textContent = s.over===1?'پیروز شدی!':'شکست خوردی…';
+    document.getElementById('ovInfo').textContent=`طبقهٔ ${fa(s.hero.floor)} — سکه ${fa(s.hero.gold)}`; }
+  else overlay.style.display='none'; }
+// flick input
+let down=null;
+function rel(pos){ const r=cv.getBoundingClientRect(); return [ (pos.clientX-r.left)/r.width*480, (pos.clientY-r.top)/r.height*460 ]; }
+cv.addEventListener('mousedown',e=>{down=rel(e);});
+window.addEventListener('mouseup',e=>{ if(!down)return; const u=rel(e); const dx=u[0]-down[0],dy=u[1]-down[1];
+  down=null; if(Math.abs(dx)<14&&Math.abs(dy)<14)return; const fx=Math.abs(dx)>Math.abs(dy)?(dx>0?1:-1):0, fy=Math.abs(dy)>Math.abs(dx)?(dy>0?1:-1):0;
+  act(fx,fy); });
+cv.addEventListener('touchstart',e=>{e.preventDefault();down=rel(e.touches[0]);},{passive:false});
+cv.addEventListener('touchend',e=>{e.preventDefault(); if(!down)return; const u=rel(e.changedTouches[0]); const dx=u[0]-down[0],dy=u[1]-down[1];
+  down=null; if(Math.abs(dx)<14&&Math.abs(dy)<14)return; const fx=Math.abs(dx)>Math.abs(dy)?(dx>0?1:-1):0, fy=Math.abs(dy)>Math.abs(dx)?(dy>0?1:-1):0; act(fx,fy);},{passive:false});
+function act(fx,fy){ if(s.over)return; let [px,py]=heroPx(); const before=s.stairs; heroAnim={x0:px,y0:py,t:performance.now(),ms:150}; flick(s,fx,fy);
+  if(s.stairs&&!before) setBanner('پلهها باز شد! به پلهها برو!'); if(s.over===1)setBanner('پیروزی!'); if(s.over===-1)setBanner('شکست…');
+  refresh(); }
+window.addEventListener('keydown',e=>{ const k=e.key.toLowerCase();
+  if(k==='r'){ s=newGame(2026); onFloor(); refresh(); return; }
+  if(s.over)return;
+  let dx=0,dy=0; if(k==='arrowup'||k==='w')dy=-1; else if(k==='arrowdown'||k==='s')dy=1;
+  else if(k==='arrowleft'||k==='a')dx=-1; else if(k==='arrowright'||k==='d')dx=1; else return;
+  let [px,py]=heroPx(); const before=s.stairs; heroAnim={x0:px,y0:py,t:performance.now(),ms:120}; step(s,dx,dy);
+  if(s.stairs&&!before) setBanner('پلهها باز شد! به پلهها برو!'); if(s.over===1)setBanner('پیروزی!'); if(s.over===-1)setBanner('شکست…');
+  refresh(); });
+document.getElementById('again').addEventListener('click',()=>{ s=newGame(2026); onFloor(); refresh(); });
+onFloor(); refresh();
+</script>
+</body>
+</html>
