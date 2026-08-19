@@ -1,12 +1,17 @@
 /* Dungeon Flicker (Fa) — Windows front-end (Win32 + GDI + Uniscribe).
  * Persian (RTL) text is rendered through Uniscribe so letters shape and
- * join correctly. The game core lives in game_logic.c. */
+ * join correctly. The game core lives in game_logic.c.
+ *
+ * Robustness: every paint is wrapped in SEH so a graphics fault never kills
+ * the game; any fault is logged to %TEMP%\DungeonFlicker.log and rendering
+ * falls back to safe GDI text. An unhandled-exception filter logs too. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <windowsx.h>
 #include <usp10.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include "game_logic.h"
 
 static HWND g_hwnd;
@@ -28,7 +33,6 @@ static int  g_dragX, g_dragY;
 #define CLR_GRID_ALT RGB(46, 55, 76)
 #define CLR_BORDER   RGB(90, 105, 135)
 #define CLR_WALL     RGB(60, 72, 98)
-#define CLR_WALL_HI  RGB(90, 106, 140)
 #define CLR_HERO     RGB(70, 170, 255)
 #define CLR_HERO_DK  RGB(30, 90, 160)
 #define CLR_RAT      RGB(150, 120, 95)
@@ -49,6 +53,8 @@ static HFONT hFontTitle, hFontBig, hFont, hFontSmall;
 static HDC  g_bufDC;      /* back buffer */
 static HBITMAP g_bufBmp, g_bufOld;
 
+static int g_render_error = 0;   /* becomes 1 after a graphics fault -> safe text */
+
 /* ---------------- animation state ---------------- */
 typedef struct { float x, y; DWORD start; int active; wchar_t text[32]; } FloatText;
 #define MAX_FLOAT 24
@@ -62,51 +68,125 @@ static DWORD g_animStart = 0;
 static wchar_t g_banner[96];   /* current bottom banner */
 static DWORD g_bannerStart = 0;
 
+/* ---------------- logging ---------------- */
+static void logmsg(const wchar_t *fmt, ...) {
+    wchar_t buf[512];
+    va_list ap; va_start(ap, fmt);
+    vswprintf(buf, 512, fmt, ap);
+    va_end(ap);
+    wchar_t p[MAX_PATH];
+    GetTempPathW(MAX_PATH, p);
+    wcscat(p, L"DungeonFlicker.log");
+    HANDLE f = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wr;
+        wchar_t line[600];
+        wsprintfW(line, L"[%lu] %s\r\n", (unsigned long)GetTickCount(), buf);
+        WriteFile(f, line, (DWORD)(wcslen(line) * sizeof(wchar_t)), &wr, NULL);
+        CloseHandle(f);
+    }
+}
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep) {
+    logmsg(L"UNHANDLED EXCEPTION code=0x%08X at 0x%p",
+           (unsigned int)ep->ExceptionRecord->ExceptionCode,
+           ep->ExceptionRecord->ExceptionAddress);
+    return EXCEPTION_CONTINUE_SEARCH;   /* let the OS finish, but we've logged */
+}
+
 /* ---------------- helpers ---------------- */
 
 /* ASCII digit -> Persian (Arabic-Indic) digit */
 static void fa_digits(const wchar_t *src, wchar_t *dst, int max) {
     int i = 0, o = 0;
     while (src[i] && o < max - 1) {
-        if (src[i] >= L'0' && src[i] <= L'9') dst[o++] = (wchar_t)(L'۰' + (src[i] - L'0'));
+        if (src[i] >= L'0' && src[i] <= L'9') dst[o++] = (wchar_t)(0x06F0 + (src[i] - L'0'));
         else dst[o++] = src[i];
         i++;
     }
     dst[o] = 0;
 }
 
-static void wprint(wchar_t *buf, const wchar_t *fmt, int val) {
-    swprintf(buf, 64, fmt, val);
+static void fill_rect_color(HDC dc, int l, int t, int r, int b, COLORREF c) {
+    HBRUSH br = CreateSolidBrush(c);
+    if (!br) return;
+    RECT rc = { l, t, r, b };
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+}
+static void ellipse_color(HDC dc, int x1, int y1, int x2, int y2, COLORREF fill, COLORREF pen) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN   p = CreatePen(PS_SOLID, 1, pen);
+    if (!b || !p) { if (b) DeleteObject(b); if (p) DeleteObject(p); return; }
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    Ellipse(dc, x1, y1, x2, y2);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(b); DeleteObject(p);
+}
+static void rect_color(HDC dc, int l, int t, int r, int b, COLORREF fill, COLORREF pen) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN   pe = CreatePen(PS_SOLID, 1, pen);
+    if (!br || !pe) { if (br) DeleteObject(br); if (pe) DeleteObject(pe); return; }
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pe);
+    Rectangle(dc, l, t, r, b);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pe);
 }
 
-/* Draw RTL Persian text with Uniscribe. align: bit0 right, bit1 center-h, bit2 center-v */
+/* Draw Persian (RTL) text. Uses Uniscribe; falls back to plain GDI if a
+ * graphics fault happened earlier (g_render_error). align:
+ *   bit0 right, bit1 center-h, bit2 center-v */
 static void draw_text(HDC dc, int x, int y, COLORREF col, HFONT font,
                       const wchar_t *text, int align, int forceRTL) {
     if (!text || !text[0]) return;
-    SelectObject(dc, font);
+    if (!font) font = hFont;
+
+    if (g_render_error) {
+        HFONT old = SelectObject(dc, font);
+        SetTextColor(dc, col);
+        SetBkMode(dc, TRANSPARENT);
+        RECT rc = { 0, 0, WIN_W, WIN_H };
+        UINT fl = DT_NOPREFIX | DT_SINGLELINE;
+        if (forceRTL) fl |= DT_RTLREADING;
+        if (align & 1) fl |= DT_RIGHT;
+        else if (align & 2) fl |= DT_CENTER;
+        if (align & 4) fl |= DT_VCENTER;
+        DrawTextW(dc, text, -1, &rc, fl);
+        SelectObject(dc, old);
+        return;
+    }
+
+    HFONT old = SelectObject(dc, font);
     SetTextColor(dc, col);
     SetBkMode(dc, TRANSPARENT);
-    SCRIPT_STRING_ANALYSIS ssa;
+    SCRIPT_STRING_ANALYSIS ssa = NULL;
     DWORD flags = SSA_GLYPHS | SSA_FALLBACK;
     if (forceRTL) flags |= SSA_RTL;
-    if (FAILED(ScriptStringAnalyse(dc, text, (int)wcslen(text), 0, -1, flags,
-                                   0, NULL, NULL, NULL, NULL, NULL, &ssa)))
-        return;
-    const SIZE *sz = ScriptString_pSize(ssa);
-    int cx = x, cy = y;
-    if (align & 1) cx = x - sz->cx;              /* right */
-    if (align & 2) cx = x - sz->cx / 2;          /* center-h */
-    if (align & 4) cy = y - sz->cy / 2;          /* center-v */
-    RECT rc = { 0, 0, WIN_W, WIN_H };
-    ScriptStringOut(ssa, cx, cy, ETO_CLIPPED, &rc, 0, 0, FALSE);
-    ScriptStringFree(ssa);
-}
-
-static void add_float(int px, int py, const wchar_t *text) {
-    if (g_floatN >= MAX_FLOAT) g_floatN = 0;   /* ring reuse */
-    FloatText *f = &g_float[g_floatN++];
-    f->x = (float)px; f->y = (float)py; f->start = GetTickCount(); f->active = 1;
-    wcscpy(f->text, text);
+    HRESULT hr = ScriptStringAnalyse(dc, text, (int)wcslen(text), 0, -1, flags,
+                                     0, NULL, NULL, NULL, NULL, NULL, &ssa);
+    if (SUCCEEDED(hr) && ssa) {
+        const SIZE *sz = ScriptString_pSize(ssa);
+        int cx = x, cy = y;
+        if (sz) {
+            if (align & 1) cx = x - sz->cx;
+            if (align & 2) cx = x - sz->cx / 2;
+            if (align & 4) cy = y - sz->cy / 2;
+        }
+        RECT rc = { 0, 0, WIN_W, WIN_H };
+        ScriptStringOut(ssa, cx, cy, ETO_CLIPPED, &rc, 0, 0, FALSE);
+        ScriptStringFree(ssa);
+    } else {
+        /* uniscribe failed -> plain fallback for this string */
+        RECT rc = { 0, 0, WIN_W, WIN_H };
+        UINT fl = DT_NOPREFIX | DT_SINGLELINE;
+        if (forceRTL) fl |= DT_RTLREADING;
+        if (align & 1) fl |= DT_RIGHT;
+        else if (align & 2) fl |= DT_CENTER;
+        if (align & 4) fl |= DT_VCENTER;
+        DrawTextW(dc, text, -1, &rc, fl);
+    }
+    SelectObject(dc, old);
 }
 
 static void cell_rect(int cx, int cy, RECT *r) {
@@ -122,27 +202,13 @@ static void hero_px(int *px, int *py) {
 
 /* ---------------- rendering ---------------- */
 
-static void draw_rounded(HDC dc, RECT *r, COLORREF fill, int inset, int radius) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN  pe = CreatePen(PS_SOLID, 0, fill);
-    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pe);
-    int x = r->left + inset, y = r->top + inset;
-    int w = (r->right - r->left) - 2 * inset;
-    int h = (r->bottom - r->top) - 2 * inset;
-    RoundRect(dc, x, y, x + w, y + h, radius, radius);
-    SelectObject(dc, ob); SelectObject(dc, op);
-    DeleteObject(br); DeleteObject(pe);
-}
-
 static void draw_grid(HDC dc) {
     for (int y = 0; y < GRID_H; y++) {
         for (int x = 0; x < GRID_W; x++) {
             RECT r; cell_rect(x, y, &r);
             COLORREF c = ((x + y) % 2) ? CLR_GRID_ALT : CLR_GRID;
             if (g_game.tile[y][x] == TILE_WALL) c = CLR_WALL;
-            HBRUSH br = CreateSolidBrush(c);
-            FillRect(dc, &r, br);
-            DeleteObject(br);
+            fill_rect_color(dc, r.left, r.top, r.right, r.bottom, c);
         }
     }
 }
@@ -153,41 +219,26 @@ static void draw_stairs(HDC dc) {
     int lx = r.left + 10, rx = r.right - 10;
     int ty = r.top + 10, by = r.bottom - 10;
     if (g_game.stairs_unlocked) {
-        HBRUSH b = CreateSolidBrush(CLR_STAIRS);
-        HPEN p = CreatePen(PS_SOLID, 2, RGB(200,240,255));
-        SelectObject(dc, b); SelectObject(dc, p);
         int n = 4;
         for (int i = 0; i < n; i++) {
             int x0 = lx + (rx - lx) * i / n;
             int x1 = lx + (rx - lx) * (i + 1) / n;
             int y0 = ty + (by - ty) * (n - 1 - i) / n;
             int y1 = ty + (by - ty) * (n - i) / n;
-            MoveToEx(dc, x0, y0, NULL); LineTo(dc, x1, y0);
-            LineTo(dc, x1, y1); LineTo(dc, x0, y1); LineTo(dc, x0, y0);
+            fill_rect_color(dc, x0, y0, x1, y1, CLR_STAIRS);
         }
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        HBRUSH bb = CreateSolidBrush(CLR_BORDER);
-        SelectObject(dc, bb);
-        Rectangle(dc, lx, ty, rx, ty + 6);
-        SelectObject(dc, b); SelectObject(dc, p);
-        DeleteObject(bb); DeleteObject(b); DeleteObject(p);
     } else {
-        /* locked: draw a padlock */
-        draw_rounded(dc, &r, RGB(70, 82, 110), 6, 8);
-        HBRUSH br = CreateSolidBrush(CLR_BORDER);
-        HPEN pe = CreatePen(PS_SOLID, 0, CLR_BORDER);
-        SelectObject(dc, br); SelectObject(dc, pe);
-        /* shackle */
-        HPEN pa = CreatePen(PS_SOLID, 4, CLR_TEXT_DIM);
-        SelectObject(dc, pa);
-        Arc(dc, lx + 12, ty + 4, rx - 12, ty + 24, lx + 18, ty + 14, rx - 18, ty + 14);
-        SelectObject(dc, pa);
-        /* body */
-        RoundRect(dc, lx + 12, ty + 14, rx - 12, by - 12, 8, 8);
-        SelectObject(dc, CreateSolidBrush(CLR_TEXT));
-        Ellipse(dc, (lx + rx) / 2 - 3, ty + 20, (lx + rx) / 2 + 3, ty + 27);
-        SelectObject(dc, br); SelectObject(dc, pe);
-        DeleteObject(pa); DeleteObject(br); DeleteObject(pe);
+        /* locked padlock */
+        fill_rect_color(dc, lx, ty, rx, by, RGB(70, 82, 110));
+        HPEN pe = CreatePen(PS_SOLID, 4, CLR_TEXT_DIM);
+        if (pe) {
+            HGDIOBJ op = SelectObject(dc, pe);
+            Arc(dc, lx + 10, ty + 2, rx - 10, ty + 20, lx + 14, ty + 11, rx - 14, ty + 11);
+            SelectObject(dc, op);
+            DeleteObject(pe);
+        }
+        fill_rect_color(dc, lx + 6, ty + 10, rx - 6, by - 6, CLR_BORDER);
+        fill_rect_color(dc, (lx + rx) / 2 - 3, ty + 16, (lx + rx) / 2 + 3, ty + 23, CLR_TEXT);
     }
 }
 
@@ -198,25 +249,12 @@ static void draw_items(HDC dc) {
         RECT r; cell_rect(it->x, it->y, &r);
         int cx = r.left + TILE / 2, cy = r.top + TILE / 2;
         if (it->type == ITEM_HEAL) {
-            HBRUSH b = CreateSolidBrush(CLR_HEAL);
-            HPEN p = CreatePen(PS_SOLID, 2, RGB(30, 130, 60));
-            SelectObject(dc, b); SelectObject(dc, p);
-            Ellipse(dc, cx - 10, cy - 10, cx + 10, cy + 10);
-            SelectObject(dc, CreateSolidBrush(RGB(240,255,244)));
-            int s = 4, t = 6;
-            Rectangle(dc, cx - s, cy - t, cx + s, cy + t);
-            Rectangle(dc, cx - t, cy - s, cx + t, cy + s);
-            SelectObject(dc, b); SelectObject(dc, p);
-            DeleteObject(b); DeleteObject(p);
+            ellipse_color(dc, cx - 10, cy - 10, cx + 10, cy + 10, CLR_HEAL, RGB(30, 130, 60));
+            fill_rect_color(dc, cx - 4, cy - 6, cx + 4, cy + 6, RGB(240, 255, 244));
+            fill_rect_color(dc, cx - 6, cy - 4, cx + 6, cy + 4, RGB(240, 255, 244));
         } else {
-            HBRUSH b = CreateSolidBrush(CLR_GOLD);
-            HPEN p = CreatePen(PS_SOLID, 2, RGB(150, 110, 20));
-            SelectObject(dc, b); SelectObject(dc, p);
-            Ellipse(dc, cx - 10, cy - 10, cx + 10, cy + 10);
-            SelectObject(dc, CreateSolidBrush(RGB(120, 85, 10)));
-            Ellipse(dc, cx - 6, cy - 6, cx + 6, cy + 6);
-            SelectObject(dc, b); SelectObject(dc, p);
-            DeleteObject(b); DeleteObject(p);
+            ellipse_color(dc, cx - 10, cy - 10, cx + 10, cy + 10, CLR_GOLD, RGB(150, 110, 20));
+            ellipse_color(dc, cx - 6, cy - 6, cx + 6, cy + 6, RGB(120, 85, 10), RGB(120, 85, 10));
         }
     }
 }
@@ -236,71 +274,47 @@ static void draw_monsters(HDC dc) {
         if (!m->alive) continue;
         RECT r; cell_rect(m->x, m->y, &r);
         int cx = r.left + TILE / 2, cy = r.top + TILE / 2;
-        COLORREF c = monster_color(m->kind);
-        HBRUSH b = CreateSolidBrush(c);
-        HPEN pe = CreatePen(PS_SOLID, 2, RGB(20, 20, 26));
-        SelectObject(dc, b); SelectObject(dc, pe);
         int rad = (m->kind == M_BOSS) ? 17 : (m->kind == M_GOLEM ? 15 : (m->kind == M_SKELETON ? 13 : 11));
-        Ellipse(dc, cx - rad, cy - rad, cx + rad, cy + rad);
-        /* eyes */
-        HBRUSH ew = CreateSolidBrush(RGB(250, 250, 250));
-        HBRUSH er = CreateSolidBrush(m->kind == M_BOSS ? RGB(255, 200, 30) : RGB(30, 30, 30));
-        SelectObject(dc, ew);
-        Ellipse(dc, cx - rad / 2 - 3, cy - 4, cx - rad / 2 + 3, cy + 4);
-        Ellipse(dc, cx + rad / 2 - 3, cy - 4, cx + rad / 2 + 3, cy + 4);
-        SelectObject(dc, er);
-        Ellipse(dc, cx - rad / 2 - 2, cy - 3, cx - rad / 2 + 2, cy + 1);
-        Ellipse(dc, cx + rad / 2 - 2, cy - 3, cx + rad / 2 + 2, cy + 1);
-        SelectObject(dc, b); SelectObject(dc, pe);
-        DeleteObject(ew); DeleteObject(er); DeleteObject(b); DeleteObject(pe);
+        ellipse_color(dc, cx - rad, cy - rad, cx + rad, cy + rad, monster_color(m->kind), RGB(20, 20, 26));
+        COLORREF eye = (m->kind == M_BOSS) ? RGB(255, 200, 30) : RGB(30, 30, 30);
+        ellipse_color(dc, cx - rad / 2 - 4, cy - 5, cx - rad / 2 + 1, cy + 1, RGB(250, 250, 250), RGB(250, 250, 250));
+        ellipse_color(dc, cx + rad / 2 - 1, cy - 5, cx + rad / 2 + 4, cy + 1, RGB(250, 250, 250), RGB(250, 250, 250));
+        ellipse_color(dc, cx - rad / 2 - 3, cy - 4, cx - rad / 2, cy, eye, eye);
+        ellipse_color(dc, cx + rad / 2, cy - 4, cx + rad / 2 + 3, cy, eye, eye);
         /* hp micro-bar */
         float f = (float)m->hp / (float)m->maxhp;
-        if (f < 0) f = 0;
+        if (f < 0) f = 0; if (f > 1) f = 1;
         int bw = 30;
-        HPEN hp = CreatePen(PS_SOLID, 0, RGB(0,0,0));
-        SelectObject(dc, hp);
-        HBRUSH hb = CreateSolidBrush(RGB(40,40,40));
-        SelectObject(dc, hb);
-        Rectangle(dc, cx - bw / 2 - 1, r.top + 3, cx + bw / 2 + 1, r.top + 8);
-        HBRUSH hf = CreateSolidBrush(CLR_HPBAR_OK);
-        SelectObject(dc, hf);
-        Rectangle(dc, cx - bw / 2, r.top + 4, cx - bw / 2 + (int)(bw * f), r.top + 7);
-        SelectObject(dc, hp);
-        DeleteObject(hp); DeleteObject(hb); DeleteObject(hf);
+        fill_rect_color(dc, cx - bw / 2 - 1, r.top + 3, cx + bw / 2 + 1, r.top + 8, RGB(40, 40, 40));
+        fill_rect_color(dc, cx - bw / 2, r.top + 4, cx - bw / 2 + (int)(bw * f), r.top + 7, CLR_HPBAR_OK);
     }
 }
 
 static void draw_hero(HDC dc) {
     int px, py; hero_px(&px, &py);
-    /* slide animation interpolation */
     if (g_animActive) {
         DWORD now = GetTickCount();
         DWORD dt = now - g_animStart;
         float t = dt / (float)ANIM_MS;
         if (t > 1) t = 1;
-        /* ease-out */
         t = 1 - (1 - t) * (1 - t);
         px = g_animFromX + (int)((px - g_animFromX) * t);
         py = g_animFromY + (int)((py - g_animFromY) * t);
         if (dt >= ANIM_MS) g_animActive = 0;
     }
-    /* glow */
-    HBRUSH glow = CreateSolidBrush(RGB(40, 90, 140));
-    SelectObject(dc, glow);
-    Ellipse(dc, px - 16, py - 16, px + 16, py + 16);
-    HBRUSH b = CreateSolidBrush(CLR_HERO);
-    HPEN pe = CreatePen(PS_SOLID, 2, CLR_HERO_DK);
-    SelectObject(dc, b); SelectObject(dc, pe);
-    Ellipse(dc, px - 12, py - 12, px + 12, py + 12);
-    /* sword (small triangle + handle) */
+    ellipse_color(dc, px - 16, py - 16, px + 16, py + 16, RGB(40, 90, 140), RGB(40, 90, 140));
+    ellipse_color(dc, px - 12, py - 12, px + 12, py + 12, CLR_HERO, CLR_HERO_DK);
+    /* sword */
     HPEN wp = CreatePen(PS_SOLID, 2, RGB(240, 250, 255));
-    SelectObject(dc, wp);
-    MoveToEx(dc, px + 6, py - 9, NULL);
-    LineTo(dc, px + 12, py - 15);
-    LineTo(dc, px + 9, py - 6);
-    LineTo(dc, px + 6, py - 9);
-    SelectObject(dc, pe); SelectObject(dc, b);
-    DeleteObject(wp); DeleteObject(b); DeleteObject(pe); DeleteObject(glow);
+    if (wp) {
+        HGDIOBJ op = SelectObject(dc, wp);
+        MoveToEx(dc, px + 6, py - 9, NULL);
+        LineTo(dc, px + 12, py - 15);
+        LineTo(dc, px + 9, py - 6);
+        LineTo(dc, px + 6, py - 9);
+        SelectObject(dc, op);
+        DeleteObject(wp);
+    }
 }
 
 static void draw_float_texts(HDC dc) {
@@ -312,62 +326,41 @@ static void draw_float_texts(HDC dc) {
         if (age > 900) { f->active = 0; continue; }
         float t = age / 900.0f;
         int y = (int)(f->y - t * 26);
-        int alpha = (int)(255 * (1 - t));
-        if (alpha < 40) alpha = 40;
         COLORREF col = RGB((t > 0.5 ? 80 : 255), 255, (t > 0.5 ? 80 : 120));
-        draw_text(dc, (int)f->x, y, col, hFontSmall, f->text, 2 /*center-h*/, 0);
+        draw_text(dc, (int)f->x, y, col, hFontSmall, f->text, 2, 0);
     }
 }
 
 static void draw_hud(HDC dc) {
-    /* panel */
-    HBRUSH pan = CreateSolidBrush(CLR_PANEL);
-    HPEN pe = CreatePen(PS_SOLID, 1, CLR_BORDER);
-    SelectObject(dc, pan); SelectObject(dc, pe);
-    Rectangle(dc, 8, 8, WIN_W - 8, 74);
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SelectObject(dc, pan);
-    DeleteObject(pan); DeleteObject(pe);
+    rect_color(dc, 8, 8, WIN_W - 8, 74, CLR_PANEL, CLR_BORDER);
 
     wchar_t tmp[64], fa[64];
-    /* HP */
-    draw_text(dc, 24, 20, CLR_TEXT_DIM, hFontSmall, L"جان:", 0, 1);
+    draw_text(dc, 24, 18, CLR_TEXT_DIM, hFontSmall, L"جان", 0, 1);
     int hpw = 180;
     int hx = 24, hy = 40;
-    HPEN bpe = CreatePen(PS_SOLID, 0, RGB(0,0,0));
-    SelectObject(dc, bpe);
-    HBRUSH hbg = CreateSolidBrush(RGB(60, 30, 30));
-    SelectObject(dc, hbg);
-    Rectangle(dc, hx - 1, hy - 1, hx + hpw + 1, hy + 14);
     float f = (float)g_game.hero.hp / (float)g_game.hero.maxhp;
-    if (f < 0) f = 0;
+    if (f < 0) f = 0; if (f > 1) f = 1;
     COLORREF hc = f > 0.4f ? CLR_HPBAR_OK : CLR_HPBAR;
-    HBRUSH hf = CreateSolidBrush(hc);
-    SelectObject(dc, hf);
-    Rectangle(dc, hx, hy, hx + (int)(hpw * f), hy + 12);
-    SelectObject(dc, bpe); SelectObject(dc, pan);
-    DeleteObject(bpe); DeleteObject(hbg); DeleteObject(hf);
+    fill_rect_color(dc, hx - 1, hy - 1, hx + hpw + 1, hy + 14, RGB(60, 30, 30));
+    fill_rect_color(dc, hx, hy, hx + (int)(hpw * f), hy + 12, hc);
     swprintf(tmp, 64, L"%d / %d", g_game.hero.hp, g_game.hero.maxhp);
     fa_digits(tmp, fa, 64);
-    draw_text(dc, hx + hpw / 2, hy + 6, CLR_TEXT, hFontSmall, fa, 6 /*center-h+center-v*/, 0);
+    draw_text(dc, hx + hpw / 2, hy + 6, CLR_TEXT, hFontSmall, fa, 6, 0);
 
-    /* floor */
     draw_text(dc, WIN_W / 2, 18, CLR_TEXT_DIM, hFontSmall, L"طبقه", 2, 1);
     swprintf(tmp, 64, L"%d / %d", g_game.hero.floor, MAX_FLOOR);
     fa_digits(tmp, fa, 64);
     draw_text(dc, WIN_W / 2, 42, CLR_TEXT, hFont, fa, 2, 1);
 
-    /* gold */
-    draw_text(dc, WIN_W - 24, 20, CLR_TEXT_DIM, hFontSmall, L"سکه", 1, 1);
+    draw_text(dc, WIN_W - 24, 18, CLR_TEXT_DIM, hFontSmall, L"سکه", 1, 1);
     swprintf(tmp, 64, L"%d", g_game.hero.gold);
     fa_digits(tmp, fa, 64);
     draw_text(dc, WIN_W - 24, 42, CLR_GOLD, hFont, fa, 1, 1);
 
-    /* attack hint on right edge of panel */
-    draw_text(dc, 120, 20, CLR_TEXT_DIM, hFontSmall, L"حمله", 0, 1);
+    draw_text(dc, 150, 18, CLR_TEXT_DIM, hFontSmall, L"حمله", 0, 1);
     swprintf(tmp, 64, L"%d", g_game.hero.atk);
     fa_digits(tmp, fa, 64);
-    draw_text(dc, 158, 42, CLR_TEXT, hFontSmall, fa, 1, 1);
+    draw_text(dc, 188, 42, CLR_TEXT, hFontSmall, fa, 1, 1);
 }
 
 static void draw_banner(HDC dc) {
@@ -385,12 +378,8 @@ static void set_banner(const wchar_t *s) {
     g_bannerStart = GetTickCount();
 }
 
-static void render(HDC dc) {
-    /* background */
-    HBRUSH bg = CreateSolidBrush(CLR_BG);
-    FillRect(dc, &(RECT){ 0, 0, WIN_W, WIN_H }, bg);
-    DeleteObject(bg);
-
+static void render_impl(HDC dc) {
+    fill_rect_color(dc, 0, 0, WIN_W, WIN_H, CLR_BG);
     draw_grid(dc);
     draw_stairs(dc);
     draw_items(dc);
@@ -398,38 +387,20 @@ static void render(HDC dc) {
     draw_hero(dc);
     draw_float_texts(dc);
 
-    /* grid border */
-    HPEN pe = CreatePen(PS_SOLID, 3, CLR_BORDER);
-    SelectObject(dc, pe);
-    Rectangle(dc, GRID_OX, GRID_OY, GRID_OX + GRID_PX, GRID_OY + GRID_PY);
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    DeleteObject(pe);
+    rect_color(dc, GRID_OX, GRID_OY, GRID_OX + GRID_PX, GRID_OY + GRID_PY, CLR_GRID_ALT, CLR_BORDER);
 
     draw_hud(dc);
     draw_banner(dc);
 
-    /* tutorial on floor 1 */
     if (g_game.hero.floor == 1 && g_game.game_over == 0) {
         draw_text(dc, WIN_W / 2, 522, CLR_TEXT_DIM, hFontSmall,
-                  L"روی قهرمان بکشید و رها کنید تا پرتاب شود  •  جهتنما: حرکت تکخانهای  •  R: شروع دوباره", 2, 1);
+                  L"روی قهرمان بکشید و رها کنید تا پرتاب شود  •  جهتنما: حرکت  •  R: شروع دوباره", 2, 1);
     }
 
-    /* overlays */
     if (g_game.game_over != 0) {
-        HBRUSH ov = CreateSolidBrush(RGB(0, 0, 0));
-        HBRUSH dark = CreateSolidBrush(RGB(5, 8, 14));
-        RECT full = { 0, 0, WIN_W, WIN_H };
-        FillRect(dc, &full, ov);
-        RECT box = { 60, 170, WIN_W - 60, 400 };
-        FillRect(dc, &box, dark);
-        HPEN bpe = CreatePen(PS_SOLID, 3, CLR_BORDER);
-        SelectObject(dc, bpe);
-        SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, box.left, box.top, box.right, box.bottom);
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        DeleteObject(bpe);
-        DeleteObject(ov); DeleteObject(dark);
-
+        fill_rect_color(dc, 0, 0, WIN_W, WIN_H, RGB(0, 0, 0));
+        fill_rect_color(dc, 60, 170, WIN_W - 60, 400, RGB(5, 8, 14));
+        rect_color(dc, 60, 170, WIN_W - 60, 400, RGB(5, 8, 14), CLR_BORDER);
         wchar_t tmp[64], fa[64];
         if (g_game.game_over == 1) {
             draw_text(dc, WIN_W / 2, 200, CLR_BANNER, hFontTitle, L"پیروز شدی!", 2, 0);
@@ -437,10 +408,27 @@ static void render(HDC dc) {
         } else {
             draw_text(dc, WIN_W / 2, 200, CLR_HPBAR, hFontTitle, L"شکست خوردی…", 2, 0);
         }
-        swprintf(tmp, 64, L"طبقهی %d  —  سکه %d", g_game.hero.floor, g_game.hero.gold);
+        swprintf(tmp, 64, L"طبقهی %d — سکه %d", g_game.hero.floor, g_game.hero.gold);
         fa_digits(tmp, fa, 64);
         draw_text(dc, WIN_W / 2, 290, CLR_GOLD, hFont, fa, 2, 0);
         draw_text(dc, WIN_W / 2, 340, CLR_TEXT_DIM, hFontSmall, L"برای شروع دوباره کلید R را بزنید", 2, 0);
+    }
+}
+
+static void render_safe(HDC dc) {
+    __try {
+        render_impl(dc);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_render_error = 1;
+        logmsg(L"render fault code=0x%08X - switching to safe rendering",
+               (unsigned int)GetExceptionCode());
+        fill_rect_color(dc, 0, 0, WIN_W, WIN_H, CLR_BG);
+        draw_grid(dc);
+        draw_stairs(dc);
+        draw_items(dc);
+        draw_monsters(dc);
+        draw_hero(dc);
+        rect_color(dc, GRID_OX, GRID_OY, GRID_OX + GRID_PX, GRID_OY + GRID_PY, CLR_GRID_ALT, CLR_BORDER);
     }
 }
 
@@ -471,12 +459,11 @@ static void do_step(int dx, int dy) {
 }
 
 /* ---------------- window ---------------- */
-static HWND g_hwnd;
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-    case WM_CREATE:
-        return 0;
+    case WM_ERASEBKGND:
+        return 1;   /* we fully paint; avoid flicker */
     case WM_TIMER:
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
@@ -484,7 +471,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
         RECT cr; GetClientRect(hwnd, &cr);
-        render(g_bufDC);
+        render_safe(g_bufDC);
         BitBlt(dc, 0, 0, cr.right, cr.bottom, g_bufDC, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
         return 0;
@@ -509,11 +496,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_KEYDOWN:
         switch (wParam) {
-            case VK_UP: case 0x57: do_step(0, -1); return 0;   /* W */
-            case VK_DOWN: case 0x53: do_step(0, 1); return 0;  /* S */
-            case VK_LEFT: case 0x41: do_step(-1, 0); return 0; /* A */
-            case VK_RIGHT: case 0x44: do_step(1, 0); return 0; /* D */
-            case 'R': game_init(&g_game, 2026); set_banner(L"شروع تازه! همهی هیولاها را نابود کن."); RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE); return 0;
+            case VK_UP:   case 0x57: do_step(0, -1); return 0;   /* W */
+            case VK_DOWN: case 0x53: do_step(0, 1); return 0;    /* S */
+            case VK_LEFT: case 0x41: do_step(-1, 0); return 0;   /* A */
+            case VK_RIGHT: case 0x44: do_step(1, 0); return 0;   /* D */
+            case 'R':
+                game_init(&g_game, 2026);
+                set_banner(L"شروع تازه! همهی هیولاها را نابود کن.");
+                RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE);
+                return 0;
         }
         return 0;
     case WM_DESTROY:
@@ -525,7 +516,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
-    (void)hPrev; (void)lpCmd; (void)nShow;
+    (void)hPrev; (void)lpCmd;
+    SetUnhandledExceptionFilter(crash_handler);
     SetProcessDPIAware();
 
     WNDCLASSW wc = { 0 };
@@ -534,10 +526,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     wc.lpszClassName = L"DungeonFlickerFaClass";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
     RegisterClassW(&wc);
 
     game_init(&g_game, 2026);
     set_banner(L"همهی هیولاها را نابود کن!");
+    logmsg(L"startup ok");
 
     hFontTitle = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -547,15 +541,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     hFontSmall = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (!hFontTitle) hFontTitle = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!hFontBig)   hFontBig   = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!hFont)      hFont      = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!hFontSmall) hFontSmall = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
-    /* back buffer */
     HDC scr = GetDC(NULL);
     g_bufDC = CreateCompatibleDC(scr);
     g_bufBmp = CreateCompatibleBitmap(scr, WIN_W, WIN_H);
-    g_bufOld = SelectObject(g_bufDC, g_bufBmp);
+    if (g_bufDC && g_bufBmp) g_bufOld = SelectObject(g_bufDC, g_bufBmp);
     ReleaseDC(NULL, scr);
+    if (!g_bufDC || !g_bufBmp) {
+        logmsg(L"back buffer allocation failed");
+        return 1;
+    }
 
-    /* compute outer window size so the CLIENT area is exactly WIN_W x WIN_H */
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT wr = { 0, 0, WIN_W, WIN_H };
     AdjustWindowRectEx(&wr, style, FALSE, 0);
@@ -567,11 +567,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"دونجون فلیکر — افسانهی دونجون",
         style, sx, sy, ww, wh, NULL, NULL, hInst, NULL);
     g_hwnd = hwnd;
-    if (!hwnd) return 1;
+    if (!hwnd) { logmsg(L"CreateWindowW failed"); return 1; }
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     SetTimer(hwnd, 1, 33, NULL);
+    logmsg(L"window shown");
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
@@ -579,8 +580,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         DispatchMessageW(&msg);
     }
 
-    SelectObject(g_bufDC, g_bufOld);
-    DeleteObject(g_bufBmp);
-    DeleteDC(g_bufDC);
+    if (g_bufOld) SelectObject(g_bufDC, g_bufOld);
+    if (g_bufBmp) DeleteObject(g_bufBmp);
+    if (g_bufDC) DeleteDC(g_bufDC);
+    logmsg(L"exit");
     return (int)msg.wParam;
 }

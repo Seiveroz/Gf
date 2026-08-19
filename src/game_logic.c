@@ -1,4 +1,5 @@
 #include "game_logic.h"
+#include <string.h>
 
 /* ---- tiny xorshift32 PRNG (deterministic, seeded) ---- */
 static uint32_t next_rand(Game *g) {
@@ -109,6 +110,8 @@ static void spawn_items(Game *g, int floor) {
 
 void game_new_floor(Game *g, int floor) {
     g->hero.floor = floor;
+    g->monster_count = 0;          /* must be set before spawn_monsters() */
+    g->item_count = 0;             /* ...so cell_free_of_entities is safe   */
     build_floor_layout(g, floor);
     /* hero resets to start corner */
     g->hero.x = 1; g->hero.y = 1;
@@ -126,6 +129,7 @@ void game_new_floor(Game *g, int floor) {
 }
 
 void game_init(Game *g, uint32_t seed) {
+    memset(g, 0, sizeof(Game));   /* zero the whole struct first */
     g->rng = seed ? seed : 0x9e3779b9u;
     g->hero.x = 1; g->hero.y = 1;
     g->hero.maxhp = 120;

@@ -8,7 +8,7 @@ PY=${PY:-/home/user/build/venv/bin/python}
 mkdir -p build
 
 echo "== Building game (DungeonFlicker.exe) =="
-"$ZIG" cc -target x86_64-windows-gnu -O2 -Isrc \
+"$ZIG" cc -target x86_64-windows-gnu -O2 -fms-extensions -Isrc \
     src/game_logic.c src/win_game.c \
     -o build/DungeonFlicker.exe -municode -luser32 -lgdi32 -lusp10
 

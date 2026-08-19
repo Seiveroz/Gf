@@ -36,8 +36,9 @@ static int nearest_monster(Game *g) {
 static void dir_to(Game *g, int tx, int ty, int *odx, int *ody) {
     static int vist[GRID_H][GRID_W];
     static int px[GRID_H][GRID_W], py[GRID_H][GRID_W];
-    int q[256], head = 0, tail = 0;
-    for (int y = 0; y < GRID_H; y++) for (int x = 0; x < GRID_W; x++) vist[y][x] = 0;
+    int q[GRID_W * GRID_H], head = 0, tail = 0;
+    for (int y = 0; y < GRID_H; y++)
+        for (int x = 0; x < GRID_W; x++) { vist[y][x] = 0; px[y][x] = 0; py[y][x] = 0; }
     q[tail++] = g->hero.y * GRID_W + g->hero.x;
     vist[g->hero.y][g->hero.x] = 1;
     int dxx[4] = {1,-1,0,0}, dyy[4] = {0,0,1,-1};
@@ -51,15 +52,17 @@ static void dir_to(Game *g, int tx, int ty, int *odx, int *ody) {
             if (g->tile[ny][nx] == TILE_WALL) continue;
             vist[ny][nx] = 1; px[ny][nx] = cx; py[ny][nx] = cy;
             if (nx == tx && ny == ty) { found = 1; fy = ny; fx = nx; break; }
-            q[tail++] = ny * GRID_W + nx;
+            if (tail < GRID_W * GRID_H) q[tail++] = ny * GRID_W + nx;
         }
     }
     /* walk back to the first step */
     *odx = 0; *ody = 0;
     if (!found) return;
     int cx = fx, cy = fy;
+    int guard = 0;
     while (!(px[cy][cx] == g->hero.x && py[cy][cx] == g->hero.y)) {
         int p = px[cy][cx], pp = py[cy][cx];
+        if (p < 0 || p >= GRID_W || pp < 0 || pp >= GRID_H || ++guard > 1000) return;
         cx = p; cy = pp;
     }
     *odx = cx - g->hero.x; *ody = cy - g->hero.y;
